@@ -65,6 +65,10 @@ export default function SmartImport(p: Props) {
   const [done, setDone] = useState<Row[] | null>(null);
   const [fileKey, setFileKey] = useState(0);
   const [hidden, setHidden] = useState<string[]>([]);
+  // "Only import rows where <column> is one of <values>" (for example one service centre code out of a state-wide list)
+  const [fCol, setFCol] = useState<number | "">("");
+  const [fVals, setFVals] = useState<string[]>([]);
+  const [fSearch, setFSearch] = useState("");
 
   const loadTemplates = useCallback(async () => {
     const { data } = await supabase.from("import_templates").select("id,name,header_row,mapping").eq("kind", p.kind).order("name");
@@ -86,7 +90,7 @@ export default function SmartImport(p: Props) {
   }, []);
 
   async function pick(f: File | null) {
-    setError(""); setPreview(null); setDone(null); setNote(""); setTplId("");
+    setError(""); setPreview(null); setDone(null); setNote(""); setTplId(""); setFCol(""); setFVals([]); setFSearch("");
     if (!f) { setMatrix([]); setFileName(""); return; }
     try {
       const m = await readMatrix(f);
@@ -118,7 +122,7 @@ export default function SmartImport(p: Props) {
 
   function changeHeaderRow(n: number) {
     const hr = Math.max(1, Math.min(n || 1, matrix.length - 1));
-    setHeaderRow(hr); setPreview(null); setDone(null); setTplId("");
+    setHeaderRow(hr); setPreview(null); setDone(null); setTplId(""); setFCol(""); setFVals([]); setFSearch("");
     setMap(autoMap((matrix[hr - 1] ?? []).map((h) => String(h ?? "").trim()), p.fields));
   }
 
@@ -137,30 +141,52 @@ export default function SmartImport(p: Props) {
   const needOk = !p.needOneOf || p.needOneOf.some((k) => map[k] !== undefined);
   const reqMissing = visibleFields.filter((f) => f.required && map[f.key] === undefined);
 
-  function buildRows(): Record<string, unknown>[] {
-    return dataRows
-      .filter((r) => r.some((c) => String(c ?? "").trim() !== ""))
-      .map((r) => {
-        const o: Record<string, string> = {};
-        for (const f of visibleFields) {
-          const i = map[f.key];
-          if (i !== undefined) o[f.key] = String(r[i] ?? "").trim();
-        }
-        return p.transform ? p.transform(o) : o;
-      });
+  const BLANK = "(blank)";
+  const cellVal = (r: unknown[], i: number) => String(r[i] ?? "").trim() || BLANK;
+  const distinct = useMemo(() => {
+    if (fCol === "") return [] as { v: string; n: number }[];
+    const m = new Map<string, number>();
+    for (const r of dataRows) {
+      if (!r.some((c) => String(c ?? "").trim() !== "")) continue;
+      const v = cellVal(r, fCol);
+      m.set(v, (m.get(v) ?? 0) + 1);
+    }
+    return [...m.entries()].map(([v, n]) => ({ v, n })).sort((a, b) => a.v.localeCompare(b.v, undefined, { numeric: true }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dataRows, fCol]);
+  const filterOn = fCol !== "" && fVals.length > 0;
+  const selectedRows = filterOn ? distinct.filter((d) => fVals.includes(d.v)).reduce((a, d) => a + d.n, 0) : null;
+
+  /** Rows to send (blank lines and rows outside the chosen filter are left out) plus each row's real line number in the file. */
+  function buildRows(): { rows: Record<string, unknown>[]; src: number[] } {
+    const rows: Record<string, unknown>[] = [];
+    const src: number[] = [];
+    dataRows.forEach((r, idx) => {
+      if (!r.some((c) => String(c ?? "").trim() !== "")) return;
+      if (filterOn && !fVals.includes(cellVal(r, fCol as number))) return;
+      const o: Record<string, string> = {};
+      for (const f of visibleFields) {
+        const i = map[f.key];
+        if (i !== undefined) o[f.key] = String(r[i] ?? "").trim();
+      }
+      rows.push(p.transform ? p.transform(o) : o);
+      src.push(idx + 1);   // 1-based position below the heading row
+    });
+    return { rows, src };
   }
 
   async function runPreview() {
     setBusy("preview"); setError(""); setDone(null);
     try {
-      const rows = buildRows();
+      const { rows, src } = buildRows();
+      if (rows.length === 0) throw new Error("No rows match your filter. Choose different values or clear the filter.");
       const all: Row[] = [];
       // a preview keeps its own memory of the file, so send it in one piece when possible
       const size = 1200;
       for (let i = 0; i < rows.length; i += size) {
         const { data, error } = await supabase.rpc(p.rpc, { p_rows: rows.slice(i, i + size), p_dry: true, ...(p.params ?? {}) });
         if (error) throw new Error(error.message);
-        for (const x of (data ?? []) as Row[]) all.push({ ...x, row_no: Number(x.row_no) + i });
+        for (const x of (data ?? []) as Row[]) all.push({ ...x, row_no: src[Number(x.row_no) - 1 + i] ?? Number(x.row_no) + i });
       }
       setPreview(all);
     } catch (e) { setError((e as Error).message); }
@@ -171,11 +197,12 @@ export default function SmartImport(p: Props) {
     setBusy("import"); setError("");
     const all: Row[] = [];
     try {
-      const rows = buildRows();
+      const { rows, src } = buildRows();
+      if (rows.length === 0) throw new Error("No rows match your filter. Choose different values or clear the filter.");
       for (let i = 0; i < rows.length; i += 100) {
         const { data, error } = await supabase.rpc(p.rpc, { p_rows: rows.slice(i, i + 100), p_dry: false, ...(p.params ?? {}) });
         if (error) throw new Error(error.message);
-        for (const x of (data ?? []) as Row[]) all.push({ ...x, row_no: Number(x.row_no) + i });
+        for (const x of (data ?? []) as Row[]) all.push({ ...x, row_no: src[Number(x.row_no) - 1 + i] ?? Number(x.row_no) + i });
       }
       setDone(all); setPreview(null);
     } catch (e) {
@@ -322,12 +349,44 @@ export default function SmartImport(p: Props) {
             </div>
           </details>
 
+          <div className="rounded border border-line">
+            <div className="flex flex-wrap items-end gap-3 bg-slate-50 px-3 py-2">
+              <div className="font-medium">Import only some rows (optional)</div>
+              <label className="text-xs text-slate-600">Pick rows by this column
+                <select className="field field-sm mt-1 block w-60" value={fCol}
+                  onChange={(e) => { setFCol(e.target.value === "" ? "" : Number(e.target.value)); setFVals([]); setFSearch(""); setPreview(null); }}>
+                  <option value="">All rows (no filter)</option>
+                  {headers.map((h, idx) => <option key={idx} value={idx}>{h || `(column ${idx + 1})`}</option>)}
+                </select>
+              </label>
+              {filterOn && <span className="text-xs text-slate-600">Only <b>{selectedRows}</b> of {dataRows.length} rows will be imported.</span>}
+            </div>
+            {fCol !== "" && (
+              <div className="space-y-2 border-t border-line p-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <input className="field field-sm w-52" placeholder="Search a value (for example a service centre code)" value={fSearch} onChange={(e) => setFSearch(e.target.value)} />
+                  <button className="btn btn-sm" onClick={() => { setFVals([...new Set([...fVals, ...distinct.filter((d) => d.v.toLowerCase().includes(fSearch.trim().toLowerCase())).map((d) => d.v)])]); setPreview(null); }}>Select all shown</button>
+                  <button className="btn btn-sm" onClick={() => { setFVals([]); setPreview(null); }}>Clear</button>
+                  <span className="text-slate-500">{distinct.length} different values in this column. Nothing selected means all rows are imported.</span>
+                </div>
+                <div className="grid max-h-56 gap-1 overflow-auto sm:grid-cols-2 lg:grid-cols-3">
+                  {distinct.filter((d) => d.v.toLowerCase().includes(fSearch.trim().toLowerCase())).slice(0, 400).map((d) => (
+                    <label key={d.v} className={`flex items-center gap-2 rounded border px-2 py-1 text-xs ${fVals.includes(d.v) ? "border-ink bg-slate-50" : "border-line"}`}>
+                      <input type="checkbox" checked={fVals.includes(d.v)} onChange={() => { setFVals(fVals.includes(d.v) ? fVals.filter((x) => x !== d.v) : [...fVals, d.v]); setPreview(null); }} />
+                      <span className="flex-1 truncate">{d.v}</span><span className="text-slate-500">{d.n} rows</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
           {!needOk && <div className="rounded border border-amber-300 bg-amber-50 p-2 text-amber-900">Match at least one of: {p.needOneOf!.map((k) => visibleFields.find((f) => f.key === k)?.label).join(", ")}.</div>}
           {reqMissing.length > 0 && <div className="rounded border border-amber-300 bg-amber-50 p-2 text-amber-900">Required: {reqMissing.map((f) => f.label).join(", ")}.</div>}
 
           <div className="flex flex-wrap items-center gap-3">
             <button className="btn btn-primary" disabled={!!busy || !needOk || reqMissing.length > 0} onClick={runPreview}>{busy === "preview" ? "Checking..." : "Preview (nothing is saved)"}</button>
-            {preview && <button className="btn btn-primary" disabled={!!busy} onClick={runImport}>{busy === "import" ? "Importing..." : `Import ${dataRows.length} rows`}</button>}
+            {preview && <button className="btn btn-primary" disabled={!!busy} onClick={runImport}>{busy === "import" ? "Importing..." : `Import ${selectedRows ?? dataRows.length} rows`}</button>}
             <span className="mx-2 hidden h-6 border-l border-line md:inline-block" />
             <input className="field w-48" placeholder="Template name" value={tplName} onChange={(e) => setTplName(e.target.value)} />
             <button className="btn btn-sm" onClick={saveTemplate}>Save these columns as template</button>
